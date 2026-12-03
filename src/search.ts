@@ -1,11 +1,9 @@
 import { openModal } from "./modal.js";
-import type { OMDbDetail, OMDbSearchResponse } from "./types.js";
+import { CONCURRENCY, OmdbApiError, fetchDetail, fetchIds } from "./api.js";
+import { hasValue, mapLimit } from "./utils.js";
+import type { OMDbDetail } from "./types.js";
 
 // ─── Constants ────────────────────────────────────────────
-
-const API_KEY            = "trilogy";
-const BASE               = "https://www.omdbapi.com/";
-const DETAIL_CONCURRENCY = 6; // trava o fan-out de requests de detalhe
 
 const GENRES = [
   "Action", "Adventure", "Animation", "Biography", "Comedy",
@@ -40,126 +38,23 @@ const COUNTRIES: { label: string; match: string }[] = [
 
 let currentSelectedLi: HTMLLIElement | null = null;
 
+// Busca em andamento. Iniciar uma busca nova aborta a anterior, então
+// duas buscas nunca escrevem na mesma lista ao mesmo tempo.
+let currentController: AbortController | null = null;
+
 // ─── Helpers ──────────────────────────────────────────────
 
+function byId<T extends HTMLElement>(id: string): T {
+  const el = document.getElementById(id);
+  if (!el) throw new Error(`Elemento #${id} não encontrado`);
+  return el as T;
+}
+
 function setStatus(msg: string, isError: boolean): void {
-  const el = document.getElementById("status-msg") as HTMLDivElement | null;
+  const el = document.getElementById("status-msg");
   if (!el) return;
   el.textContent = msg;
   el.className   = isError ? "error" : "";
-}
-
-/**
- * Roda `worker` sobre `items` com no máximo `limit` execuções em paralelo,
- * em vez de disparar tudo de uma vez com Promise.all. Evita estourar o
- * rate limit da OMDb em buscas amplas (ex.: filtro de década com muitos IDs).
- */
-async function mapLimit<T, R>(
-  items: T[],
-  limit: number,
-  worker: (item: T, index: number) => Promise<R>
-): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let cursor = 0;
-
-  async function run(): Promise<void> {
-    while (cursor < items.length) {
-      const i = cursor++;
-      results[i] = await worker(items[i], i);
-    }
-  }
-
-  const workers = Array.from({ length: Math.min(limit, items.length) }, run);
-  await Promise.all(workers);
-  return results;
-}
-
-function buildUrl(title: string, type: string, page: number, y: number | null): string {
-  const params = new URLSearchParams({
-    s:      title,
-    apikey: API_KEY,
-    page:   String(page),
-  });
-  if (type) params.set("type", type);
-  if (y)    params.set("y",    String(y));
-  return `${BASE}?${params.toString()}`;
-}
-
-// ─── Data fetching ────────────────────────────────────────
-
-type FetchIdsResult = { ids: string[]; failedYears: number };
-
-/**
- * Extrai totalResults de forma segura. A OMDb às vezes retorna o número
- * formatado com vírgula de milhar (ex: "1,234"), e parseInt() sozinho
- * para na vírgula e devolve só "1" — removemos as vírgulas antes.
- */
-function parseTotalResults(raw: string | undefined): number {
-  const cleaned = (raw ?? "0").replace(/,/g, "");
-  const n = parseInt(cleaned, 10);
-  return isNaN(n) ? 0 : n;
-}
-
-async function fetchIds(
-  title:     string,
-  type:      string,
-  startYear: number | null,
-  endYear:   number | null
-): Promise<FetchIdsResult> {
-  const yearList: (number | null)[] = [];
-  if (startYear && endYear) {
-    for (let y = startYear; y <= endYear; y++) yearList.push(y);
-  } else {
-    yearList.push(null);
-  }
-
-  const seenIds = new Set<string>();
-  const ids: string[] = [];
-  let failedYears = 0;
-
-  // Fase 1: primeira página de cada ano, respeitando DETAIL_CONCURRENCY
-  // (antes disparava todos os anos em paralelo sem limite nenhum).
-  // Cada ano roda isolado em try/catch: um fetch que falha não derruba
-  // os outros anos nem a busca inteira.
-  const extraPageJobs: { y: number | null; page: number }[] = [];
-
-  await mapLimit(yearList, DETAIL_CONCURRENCY, async y => {
-    try {
-      const data = await fetch(buildUrl(title, type, 1, y))
-        .then(r => r.json() as Promise<OMDbSearchResponse>);
-
-      if (!data.Search) return;
-      for (const m of data.Search) {
-        if (!seenIds.has(m.imdbID)) { seenIds.add(m.imdbID); ids.push(m.imdbID); }
-      }
-
-      const total = Math.min(parseTotalResults(data.totalResults), 100);
-      const pages = Math.min(Math.ceil(total / 10), 5);
-      for (let p = 2; p <= pages; p++) extraPageJobs.push({ y, page: p });
-    } catch (err) {
-      console.error(`Falha ao buscar ano ${y}:`, err);
-      failedYears++;
-    }
-  });
-
-  // Fase 2: páginas extras de todos os anos, também limitadas globalmente
-  // (antes cada ano tinha seu próprio limite de 6, então numa década
-  // inteira o fan-out real podia passar de 50 requests simultâneos).
-  await mapLimit(extraPageJobs, DETAIL_CONCURRENCY, async ({ y, page }) => {
-    try {
-      const data = await fetch(buildUrl(title, type, page, y))
-        .then(r => r.json() as Promise<OMDbSearchResponse>);
-
-      if (!data.Search) return;
-      for (const m of data.Search) {
-        if (!seenIds.has(m.imdbID)) { seenIds.add(m.imdbID); ids.push(m.imdbID); }
-      }
-    } catch (err) {
-      console.error(`Falha ao buscar página ${page} do ano ${y}:`, err);
-    }
-  });
-
-  return { ids, failedYears };
 }
 
 // ─── Filtering ────────────────────────────────────────────
@@ -171,10 +66,8 @@ function matchesFilters(
   startYear:  number | null,
   endYear:    number | null
 ): boolean {
-  if (movie.Response !== "True") return false;
-
   if (startYear && endYear) {
-    const y = parseInt(movie.Year);
+    const y = parseInt(movie.Year, 10);
     if (isNaN(y) || y < startYear || y > endYear) return false;
   }
 
@@ -191,16 +84,26 @@ function matchesFilters(
 // ─── Rendering ────────────────────────────────────────────
 
 function renderMovieLi(movie: OMDbDetail, listEl: HTMLUListElement): void {
-  const li     = document.createElement("li");
-  const rating = movie.imdbRating && movie.imdbRating !== "N/A"
-    ? ` &middot; &#9733; ${movie.imdbRating}` : "";
+  const li  = document.createElement("li");
+  const btn = document.createElement("button");
+  btn.type      = "button";
+  btn.className = "movie-btn";
 
-  li.innerHTML = `
-    <div class="movie-title">${movie.Title}</div>
-    <div class="movie-meta">${movie.Year} &middot; ${movie.Runtime}${rating}</div>
-  `;
+  const title = document.createElement("span");
+  title.className   = "movie-title";
+  title.textContent = movie.Title;
 
-  li.addEventListener("click", () => {
+  const metaParts = [movie.Year, movie.Runtime].filter(hasValue);
+  if (hasValue(movie.imdbRating)) metaParts.push(`\u2605 ${movie.imdbRating}`);
+
+  const meta = document.createElement("span");
+  meta.className   = "movie-meta";
+  meta.textContent = metaParts.join(" \u00b7 ");
+
+  btn.append(title, meta);
+  li.appendChild(btn);
+
+  btn.addEventListener("click", () => {
     currentSelectedLi?.classList.remove("active");
     li.classList.add("active");
     currentSelectedLi = li;
@@ -218,19 +121,26 @@ async function searchMovies(
   genreVal:   string,
   countryVal: string
 ): Promise<void> {
-  const decadeFilter  = document.getElementById("decade-filter")  as HTMLSelectElement;
-  const resultsEl     = document.getElementById("results")        as HTMLUListElement;
-  const resultCountEl = document.getElementById("result-count")   as HTMLSpanElement;
+  currentController?.abort();
+  const controller = new AbortController();
+  currentController = controller;
+  const { signal } = controller;
 
-  const startYear = decadeFilter.value ? parseInt(decadeFilter.value) : null;
+  const decadeFilter  = byId<HTMLSelectElement>("decade-filter");
+  const resultsEl     = byId<HTMLUListElement>("results");
+  const resultCountEl = byId<HTMLSpanElement>("result-count");
+
+  const startYear = decadeFilter.value ? parseInt(decadeFilter.value, 10) : null;
   const endYear   = startYear ? startYear + 9 : null;
 
+  currentSelectedLi = null;
   setStatus("Searching...", false);
   resultsEl.innerHTML       = "";
   resultCountEl.textContent = "";
 
   try {
-    const { ids, failedYears } = await fetchIds(title, type, startYear, endYear);
+    const { ids, failedRequests } = await fetchIds(title, type, startYear, endYear, signal);
+    if (signal.aborted) return; // uma busca mais nova assumiu
 
     if (!ids.length) {
       setStatus("No results found.", true);
@@ -240,14 +150,8 @@ async function searchMovies(
 
     setStatus(`Loading details for ${ids.length} results...`, false);
 
-    const details = await mapLimit(ids, DETAIL_CONCURRENCY, async id => {
-      try {
-        const res = await fetch(`${BASE}?i=${id}&apikey=${API_KEY}&plot=full`);
-        return (await res.json()) as OMDbDetail;
-      } catch {
-        return null;
-      }
-    });
+    const details = await mapLimit(ids, CONCURRENCY, id => fetchDetail(id, signal), signal);
+    if (signal.aborted) return;
 
     const failedCount = details.filter(d => d === null).length;
 
@@ -258,8 +162,7 @@ async function searchMovies(
 
     if (!results.length) {
       setStatus("No results found for those filters.", true);
-      resultsEl.innerHTML       = `<li class="empty-state">No results.</li>`;
-      resultCountEl.textContent = "";
+      resultsEl.innerHTML = `<li class="empty-state">No results.</li>`;
       return;
     }
 
@@ -267,15 +170,22 @@ async function searchMovies(
     resultCountEl.textContent = countMsg;
 
     const warnings: string[] = [];
-    if (failedCount > 0)  warnings.push(`${failedCount} falharam ao carregar`);
-    if (failedYears > 0)  warnings.push(`${failedYears} ano(s) falharam na busca`);
+    if (failedCount > 0)    warnings.push(`${failedCount} failed to load`);
+    if (failedRequests > 0) warnings.push(`${failedRequests} search request(s) failed`);
 
     setStatus(warnings.length ? `${countMsg} (${warnings.join(", ")})` : "", warnings.length > 0);
     results.forEach(m => renderMovieLi(m, resultsEl));
 
   } catch (err) {
+    if (signal.aborted) return;
+    if (err instanceof OmdbApiError) {
+      setStatus(`OMDb: ${err.message}`, true);
+      return;
+    }
     console.error(err);
     setStatus("Connection error.", true);
+  } finally {
+    if (currentController === controller) currentController = null;
   }
 }
 
@@ -283,6 +193,8 @@ async function searchMovies(
 
 export function renderSearch(app: HTMLElement): void {
   currentSelectedLi = null;
+  currentController?.abort();
+  currentController = null;
 
   const genreOptions   = `<option value="">All genres</option>` +
     GENRES.map(g => `<option value="${g}">${g}</option>`).join("");
@@ -302,15 +214,15 @@ export function renderSearch(app: HTMLElement): void {
       </div>
 
       <div class="search-block search-block--divided">
-        <label class="search-label">Filters</label>
-        <div class="search-filters-grid">
-          <select id="type-filter">
+        <span class="search-label" id="filters-label">Filters</span>
+        <div class="search-filters-grid" role="group" aria-labelledby="filters-label">
+          <select id="type-filter" aria-label="Type">
             <option value="">All types</option>
             <option value="movie">Movie</option>
             <option value="series">Series</option>
             <option value="episode">Episode</option>
           </select>
-          <select id="decade-filter">
+          <select id="decade-filter" aria-label="Decade">
             <option value="">All decades</option>
             <option value="1920">1920s</option>
             <option value="1930">1930s</option>
@@ -324,49 +236,43 @@ export function renderSearch(app: HTMLElement): void {
             <option value="2010">2010s</option>
             <option value="2020">2020s</option>
           </select>
-          <select id="genre-filter">${genreOptions}</select>
-          <select id="country-filter">${countryOptions}</select>
+          <select id="genre-filter" aria-label="Genre">${genreOptions}</select>
+          <select id="country-filter" aria-label="Country">${countryOptions}</select>
         </div>
-        <p class="search-hint">All fields are optional — use any combination.</p>
+        <p class="search-hint">
+          Only the title is required. Genre and country are applied locally, over the
+          first 50 results the API returns per query (per year, when a decade is selected).
+        </p>
       </div>
 
-      <button class="btn-search btn-search--full" id="btn-search">Search</button>
+      <button type="button" class="btn-search btn-search--full" id="btn-search">Search</button>
 
-      <div id="status-msg"></div>
+      <div id="status-msg" role="status" aria-live="polite"></div>
     </div>
 
-    <div class="content">
-      <div class="ranks-col">
-        <div class="results-col" id="results-col">
-          <div class="results-header">
-            <h3>Results</h3>
-            <span id="result-count"></span>
-          </div>
-          <ul id="results"></ul>
-        </div>
+    <section class="content">
+      <div class="results-header">
+        <h3>Results</h3>
+        <span id="result-count"></span>
       </div>
-    </div>
+      <ul id="results"></ul>
+    </section>
   `;
 
-  const searchInput = document.getElementById("search")         as HTMLInputElement;
-  const typeEl      = document.getElementById("type-filter")    as HTMLSelectElement;
-  const genreEl     = document.getElementById("genre-filter")   as HTMLSelectElement;
-  const countryEl   = document.getElementById("country-filter") as HTMLSelectElement;
-  const btnSearch   = document.getElementById("btn-search")     as HTMLButtonElement;
+  const searchInput = byId<HTMLInputElement>("search");
+  const typeEl      = byId<HTMLSelectElement>("type-filter");
+  const genreEl     = byId<HTMLSelectElement>("genre-filter");
+  const countryEl   = byId<HTMLSelectElement>("country-filter");
+  const btnSearch   = byId<HTMLButtonElement>("btn-search");
 
   function doSearch(): void {
-    const titleQ   = searchInput.value.trim();
-    const typeQ    = typeEl.value;
-    const genreQ   = genreEl.value;
-    const countryQ = countryEl.value;
+    const titleQ = searchInput.value.trim();
 
     if (!titleQ) {
-      const statusEl       = document.getElementById("status-msg") as HTMLDivElement;
-      statusEl.textContent = "Enter a title to search.";
-      statusEl.className   = "error";
+      setStatus("Enter a title to search.", true);
       return;
     }
-    searchMovies(titleQ, typeQ, genreQ, countryQ);
+    void searchMovies(titleQ, typeEl.value, genreEl.value, countryEl.value);
   }
 
   btnSearch.addEventListener("click", doSearch);
